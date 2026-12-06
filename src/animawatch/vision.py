@@ -12,7 +12,6 @@ Includes:
 import asyncio
 import base64
 import json
-import logging
 import math
 import mimetypes
 import shutil
@@ -21,6 +20,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
+from logging import WARNING
 from pathlib import Path
 from typing import Any, TypedDict, TypeVar
 
@@ -324,7 +324,7 @@ class GeminiProvider(VisionProvider):
         except Exception as e:  # cleanup must never mask the result or the real error
             log_extra(
                 "Could not delete uploaded video from Gemini Files",
-                level=logging.WARNING,
+                level=WARNING,
                 file_name=file_name,
                 error_type=type(e).__name__,
                 error=str(e),
