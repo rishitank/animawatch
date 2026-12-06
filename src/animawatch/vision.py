@@ -40,6 +40,13 @@ T = TypeVar("T")
 # Maximum time to wait for video processing (5 minutes)
 MAX_PROCESSING_SECONDS = 300
 
+# Maximum time a delete of an uploaded video may take
+DELETE_TIMEOUT_SECONDS = 15
+
+# Strong references to upload deletes still running after their caller was
+# cancelled, so they are not garbage-collected before they finish
+_background_deletes: set[asyncio.Task[None]] = set()
+
 # Frames sampled from a video for Ollama, which takes images only: up to 240
 # candidates spread over the whole video (every 250 ms, or wider for videos
 # over 60 s), then at most 8 of them spread from the first to the last
@@ -311,12 +318,15 @@ class GeminiProvider(VisionProvider):
     async def _delete_upload(self, file_name: str) -> None:
         """Delete an uploaded file, logging rather than raising if the delete fails."""
         try:
-            await self.client.aio.files.delete(name=file_name)
-        except Exception as e:  # noqa: BLE001 - cleanup must never mask the result or the real error
+            await asyncio.wait_for(
+                self.client.aio.files.delete(name=file_name), DELETE_TIMEOUT_SECONDS
+            )
+        except Exception as e:  # cleanup must never mask the result or the real error
             log_extra(
                 "Could not delete uploaded video from Gemini Files",
                 level=logging.WARNING,
                 file_name=file_name,
+                error_type=type(e).__name__,
                 error=str(e),
             )
 
@@ -363,9 +373,9 @@ class GeminiProvider(VisionProvider):
                 raise RuntimeError("Uploaded video file name not available")
             file_name = video_file.name
 
-            # The upload is deleted whatever happens next (a processing timeout, a
-            # failed state or a failed generate_content), so no recording is left
-            # in the user's Gemini Files storage.
+            # From here on the upload is deleted whatever happens (a processing
+            # timeout, a failed state, a failed generate_content or a cancelled
+            # request), so no recording is left in the user's Gemini Files storage.
             try:
                 # Wait for processing with timeout
                 upload_start = time.monotonic()
@@ -398,7 +408,13 @@ class GeminiProvider(VisionProvider):
                     contents=contents,  # type: ignore[arg-type]
                 )
             finally:
-                await self._delete_upload(file_name)
+                # The delete runs as its own task, shielded: if this request is
+                # cancelled (an MCP cancel scope re-raises at every await inside
+                # it), the delete still finishes in the background.
+                delete = asyncio.ensure_future(self._delete_upload(file_name))
+                _background_deletes.add(delete)
+                delete.add_done_callback(_background_deletes.discard)
+                await asyncio.shield(delete)
 
             result = str(response.text) if response.text else ""
 
