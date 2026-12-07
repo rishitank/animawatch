@@ -11,7 +11,6 @@ Includes:
 
 import asyncio
 import base64
-import contextlib
 import json
 import math
 import mimetypes
@@ -21,6 +20,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
+from logging import WARNING
 from pathlib import Path
 from typing import Any, TypedDict, TypeVar
 
@@ -39,6 +39,13 @@ T = TypeVar("T")
 
 # Maximum time to wait for video processing (5 minutes)
 MAX_PROCESSING_SECONDS = 300
+
+# Maximum time a delete of an uploaded video may take
+DELETE_TIMEOUT_SECONDS = 15
+
+# Strong references to upload deletes still running after their caller was
+# cancelled, so they are not garbage-collected before they finish
+_background_deletes: set[asyncio.Task[None]] = set()
 
 # Frames sampled from a video for Ollama, which takes images only: up to 240
 # candidates spread over the whole video (every 250 ms, or wider for videos
@@ -308,6 +315,21 @@ class GeminiProvider(VisionProvider):
             provider="gemini",
         )
 
+    async def _delete_upload(self, file_name: str) -> None:
+        """Delete an uploaded file, logging rather than raising if the delete fails."""
+        try:
+            await asyncio.wait_for(
+                self.client.aio.files.delete(name=file_name), DELETE_TIMEOUT_SECONDS
+            )
+        except Exception as e:  # cleanup must never mask the result or the real error
+            log_extra(
+                "Could not delete uploaded video from Gemini Files",
+                level=WARNING,
+                file_name=file_name,
+                error_type=type(e).__name__,
+                error=str(e),
+            )
+
     @with_retry(VISION_RETRY_CONFIG, vision_circuit)
     async def analyze_video(
         self, video_path: Path, prompt: str, structured: bool = False
@@ -351,41 +373,48 @@ class GeminiProvider(VisionProvider):
                 raise RuntimeError("Uploaded video file name not available")
             file_name = video_file.name
 
-            # Wait for processing with timeout
-            upload_start = time.monotonic()
-            while video_file.state and video_file.state.name == "PROCESSING":
-                elapsed = time.monotonic() - upload_start
-                if elapsed > MAX_PROCESSING_SECONDS:
-                    raise TimeoutError(
-                        f"Video processing timed out after {MAX_PROCESSING_SECONDS}s "
-                        f"for file: {file_name}"
-                    )
-                await asyncio.sleep(1)
-                video_file = await self.client.aio.files.get(name=file_name)
+            # From here on the upload is deleted whatever happens (a processing
+            # timeout, a failed state, a failed generate_content or a cancelled
+            # request), so no recording is left in the user's Gemini Files storage.
+            try:
+                # Wait for processing with timeout
+                upload_start = time.monotonic()
+                while video_file.state and video_file.state.name == "PROCESSING":
+                    elapsed = time.monotonic() - upload_start
+                    if elapsed > MAX_PROCESSING_SECONDS:
+                        raise TimeoutError(
+                            f"Video processing timed out after {MAX_PROCESSING_SECONDS}s "
+                            f"for file: {file_name}"
+                        )
+                    await asyncio.sleep(1)
+                    video_file = await self.client.aio.files.get(name=file_name)
 
-            if video_file.state and video_file.state.name == "FAILED":
-                raise RuntimeError(f"Video processing failed: {video_file.state.name}")
+                if video_file.state and video_file.state.name == "FAILED":
+                    raise RuntimeError(f"Video processing failed: {video_file.state.name}")
 
-            # Validate video URI before creating Part
-            if not video_file.uri:
-                raise RuntimeError(f"Video file URI not available for: {file_name}")
+                # Validate video URI before creating Part
+                if not video_file.uri:
+                    raise RuntimeError(f"Video file URI not available for: {file_name}")
 
-            # Generate analysis
-            video_part = types.Part.from_uri(
-                file_uri=video_file.uri,
-                mime_type="video/webm",
-            )
-            prompt_part = types.Part.from_text(text=effective_prompt)
-            contents: list[types.Part] = [video_part, prompt_part]
-            response = await self.client.aio.models.generate_content(
-                model=self.model_name,
-                contents=contents,  # type: ignore[arg-type]
-            )
-
-            # Clean up uploaded file (file may already be deleted or not accessible)
-            # Suppress only expected errors: file not found or permission denied
-            with contextlib.suppress(FileNotFoundError, PermissionError, OSError):
-                await self.client.aio.files.delete(name=file_name)
+                # Generate analysis
+                video_part = types.Part.from_uri(
+                    file_uri=video_file.uri,
+                    mime_type="video/webm",
+                )
+                prompt_part = types.Part.from_text(text=effective_prompt)
+                contents: list[types.Part] = [video_part, prompt_part]
+                response = await self.client.aio.models.generate_content(
+                    model=self.model_name,
+                    contents=contents,  # type: ignore[arg-type]
+                )
+            finally:
+                # The delete runs as its own task, shielded: if this request is
+                # cancelled (an MCP cancel scope re-raises at every await inside
+                # it), the delete still finishes in the background.
+                delete = asyncio.ensure_future(self._delete_upload(file_name))
+                _background_deletes.add(delete)
+                delete.add_done_callback(_background_deletes.discard)
+                await asyncio.shield(delete)
 
             result = str(response.text) if response.text else ""
 
