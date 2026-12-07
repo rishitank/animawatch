@@ -181,33 +181,39 @@ def _generation_that_waits(client: MagicMock) -> asyncio.Event:
     return started
 
 
-def _delete_that_records(client: MagicMock) -> list[str]:
-    """A delete that awaits before it finishes (so a cancellation would reach it)."""
+def _delete_that_records(client: MagicMock) -> tuple[list[str], asyncio.Event]:
+    """A delete that awaits before it finishes (so a cancellation would reach it).
+
+    Returns the names it finished deleting, and an event set once it has finished.
+    """
     finished: list[str] = []
+    done = asyncio.Event()
 
     async def delete(*, name: str) -> None:
         await asyncio.sleep(0.05)
         finished.append(name)
+        done.set()
 
     client.aio.files.delete = AsyncMock(side_effect=delete)
-    return finished
+    return finished, done
 
 
-async def _drain_background_deletes() -> None:
-    await asyncio.gather(*list(vision._background_deletes))
+async def _wait_for_delete(done: asyncio.Event) -> None:
+    """Wait for the delete to finish; a delete that was cancelled never sets ``done``."""
+    await asyncio.wait_for(done.wait(), timeout=2)
 
 
 @pytest.mark.asyncio
 async def test_upload_deleted_when_task_cancelled(client: MagicMock, video_path: Path) -> None:
     started = _generation_that_waits(client)
-    finished = _delete_that_records(client)
+    finished, done = _delete_that_records(client)
 
     task = asyncio.create_task(GeminiProvider().analyze_video(video_path, "Analyze"))
     await started.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await _drain_background_deletes()
+    await _wait_for_delete(done)
 
     assert finished == ["test-video"]
 
@@ -219,7 +225,7 @@ async def test_upload_deleted_when_anyio_scope_cancelled(
     """The MCP SDK cancels a request through an anyio cancel scope, which re-raises the
     cancellation at every await inside it; the delete must still finish."""
     started = _generation_that_waits(client)
-    finished = _delete_that_records(client)
+    finished, done = _delete_that_records(client)
     scopes: list[anyio.CancelScope] = []
 
     async def request() -> None:
@@ -231,6 +237,6 @@ async def test_upload_deleted_when_anyio_scope_cancelled(
     await started.wait()
     scopes[0].cancel()
     await task
-    await _drain_background_deletes()
+    await _wait_for_delete(done)
 
     assert finished == ["test-video"]
