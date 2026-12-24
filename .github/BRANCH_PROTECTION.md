@@ -45,7 +45,5 @@ Rulesets provide:
 
 ## Notes
 
-- The release workflow uses `actions/github-script` to auto-merge Release PRs
-- If rulesets block auto-merge, configure bypass actors for the release bot
-- Or manually merge Release PRs when they're created
+- Nothing merges by itself: every pull request, Release PRs included, is reviewed and merged by hand
 
