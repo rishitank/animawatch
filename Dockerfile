@@ -1,7 +1,7 @@
 # Apify Actor image for AnimaWatch (Standby mode, MCP at /mcp).
 # The base image ships Python 3.13 with Playwright 1.65.0 and its browsers.
 # Images: https://docs.apify.com/platform/actors/development/base-docker-images
-FROM apify/actor-python-playwright:3.13-1.65.0
+FROM apify/actor-python-playwright:3.15-1.65.0
 
 USER myuser
 
